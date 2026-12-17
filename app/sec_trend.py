@@ -9,13 +9,12 @@ each XBRL concept to build a multi-quarter trend pack.
 from __future__ import annotations
 
 import copy
-import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from threading import Lock
 from typing import Any
 
+from app._perf import TTLCache
 from app.market_data import clean_ticker
 from app.sec import SEC_DATA_BASE, SecDataError
 
@@ -142,14 +141,7 @@ class MetricSeries:
     trend: str
 
 
-@dataclass(frozen=True)
-class _CacheEntry:
-    expires_at: float
-    value: dict[str, Any]
-
-
-_TREND_CACHE: dict[str, _CacheEntry] = {}
-_TREND_CACHE_LOCK = Lock()
+_TREND_CACHE = TTLCache(DEFAULT_TREND_CACHE_SECONDS, max_bytes=16 * 1024 * 1024)
 
 
 # ---------------------------------------------------------------------------
@@ -904,33 +896,19 @@ def _cache_key(symbol: str, quarters: int) -> str:
 
 
 def _cached_value(symbol: str, quarters: int) -> dict[str, Any] | None:
-    key = _cache_key(symbol, quarters)
-    with _TREND_CACHE_LOCK:
-        entry = _TREND_CACHE.get(key)
-        if entry is None:
-            return None
-        if entry.expires_at < time.monotonic():
-            _TREND_CACHE.pop(key, None)
-            return None
-        return copy.deepcopy(entry.value)
+    return copy.deepcopy(_TREND_CACHE.get(_cache_key(symbol, quarters)))
 
 
 def _remember_value(
     symbol: str, quarters: int, value: dict[str, Any], ttl_seconds: float
 ) -> None:
-    if ttl_seconds <= 0:
-        return
-    with _TREND_CACHE_LOCK:
-        _TREND_CACHE[_cache_key(symbol, quarters)] = _CacheEntry(
-            expires_at=time.monotonic() + ttl_seconds,
-            value=copy.deepcopy(value),
-        )
+    if ttl_seconds > 0:
+        _TREND_CACHE.set(_cache_key(symbol, quarters), copy.deepcopy(value), ttl_seconds=ttl_seconds)
 
 
 def clear_trend_cache() -> None:
     """Test helper — drop all cached trend packs."""
-    with _TREND_CACHE_LOCK:
-        _TREND_CACHE.clear()
+    _TREND_CACHE.clear()
 
 
 def _empty_pack(
