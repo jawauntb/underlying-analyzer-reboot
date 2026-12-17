@@ -142,8 +142,9 @@ class TTLCache:
             entry = self._store.get(key)
             return entry.value if entry is not None else None
 
-    def set(self, key: Hashable, value: Any) -> None:
-        if self.ttl_seconds <= 0 or self.max_entries <= 0 or self.max_bytes <= 0:
+    def set(self, key: Hashable, value: Any, *, ttl_seconds: float | None = None) -> None:
+        ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
+        if ttl <= 0 or self.max_entries <= 0 or self.max_bytes <= 0:
             return
         size = estimated_size((key, value)) + 128
         with self._lock:
@@ -158,7 +159,7 @@ class TTLCache:
             ):
                 oldest = min(self._store, key=lambda k: self._store[k].expires_at)
                 self._remove(oldest)
-            self._store[key] = _Entry(value, now + self.ttl_seconds, size)
+            self._store[key] = _Entry(value, now + ttl, size)
             self._bytes += size
 
     def clear(self) -> None:
