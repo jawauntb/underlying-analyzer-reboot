@@ -24,7 +24,6 @@ from flask import (
 )
 from flask_cors import CORS
 
-from app._perf import ttl_cached
 from app.agent import (
     AgentError,
     normalize_history,
@@ -163,25 +162,10 @@ DOCS_DIR = ROOT_DIR / "docs"
 DEFAULT_MAX_RESULTS = 10
 MAX_RESULTS_CAP = 50
 RIDGE_GROWTH_PERIODS = ("6mo", "1y", "2y")
-# Short TTL: SEC source packs are idempotent per ticker and only change when a new
-# filing lands (quarterly cadence), so a few minutes of response caching is safe and
-# spares repeat callers the per-filing fetch + assembly work on cache-cold clients.
-SEC_SOURCE_PACK_TTL_SECONDS = 300
 
 
 class SupabaseAuthError(ValueError):
     pass
-
-
-@ttl_cached(SEC_SOURCE_PACK_TTL_SECONDS)
-def _cached_sec_source_pack(client: SecClient, ticker: str) -> dict[str, Any]:
-    """Memoize the idempotent SEC source pack by (client, ticker) for a short TTL.
-
-    Keyed on the client instance so distinct app instances (and tests) never share
-    cache state. Side-effect-free read; the returned dict is already a shared cached
-    object inside ``SecClient`` and callers here only serialize it.
-    """
-    return client.get_source_pack(ticker)
 
 
 @dataclass(frozen=True)
@@ -628,7 +612,7 @@ def create_app() -> Flask:
     @app.get("/api/sec/<ticker>")
     def sec_source_pack(ticker: str) -> Any:
         try:
-            return jsonify(_cached_sec_source_pack(get_sec_client(), ticker))
+            return jsonify(get_sec_client().get_source_pack(ticker))
         except (ValueError, SecDataError, MarketDataError) as exc:
             return jsonify({"error": str(exc)}), 400
 
