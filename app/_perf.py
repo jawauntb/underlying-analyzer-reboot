@@ -8,10 +8,11 @@ each module re-implementing the same pattern.
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from collections.abc import Callable, Hashable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from functools import wraps
 from typing import Any, TypeVar, cast
 
@@ -76,46 +77,94 @@ def pooled_session(
 class _Entry:
     value: Any
     expires_at: float
+    size_bytes: int
 
 
 F = TypeVar("F", bound=Callable[..., Any])
 
 
-class TTLCache:
-    """A tiny thread-safe TTL cache. Monotonic clock; never serves stale entries."""
+def estimated_size(value: Any) -> int:
+    """Approximate retained bytes, including nested containers and dataclass fields.
 
-    def __init__(self, ttl_seconds: float, max_entries: int = 512) -> None:
+    Scientific arrays/dataframes generally report their storage via __sizeof__.
+    This is a cache admission budget, not a hard bound on process RSS.
+    """
+    seen: set[int] = set()
+
+    def measure(obj: Any) -> int:
+        identity = id(obj)
+        if identity in seen:
+            return 0
+        seen.add(identity)
+        size = sys.getsizeof(obj)
+        if isinstance(obj, dict):
+            return size + sum(measure(k) + measure(v) for k, v in obj.items())
+        if isinstance(obj, (tuple, list, set, frozenset)):
+            return size + sum(measure(item) for item in obj)
+        if is_dataclass(obj) and not isinstance(obj, type):
+            return size + sum(measure(getattr(obj, field.name)) for field in fields(obj))
+        # NumPy views may not own their backing buffer.
+        if type(obj).__module__.startswith("numpy") and hasattr(obj, "nbytes"):
+            size = max(size, int(obj.nbytes))
+            base = getattr(obj, "base", None)
+            if base is not None:
+                size = max(size, measure(base))
+        return size
+
+    return measure(value)
+
+
+class TTLCache:
+    """Thread-safe TTL cache with entry and estimated-byte budgets."""
+
+    def __init__(
+        self, ttl_seconds: float, max_entries: int = 512, *, max_bytes: int = 16 * 1024 * 1024
+    ) -> None:
         self.ttl_seconds = ttl_seconds
         self.max_entries = max_entries
+        self.max_bytes = max_bytes
         self._store: dict[Hashable, _Entry] = {}
+        self._bytes = 0
         self._lock = threading.Lock()
+
+    def _remove(self, key: Hashable) -> None:
+        self._bytes -= self._store.pop(key).size_bytes
+
+    def _expire(self, now: float) -> None:
+        for key in [k for k, entry in self._store.items() if entry.expires_at <= now]:
+            self._remove(key)
 
     def get(self, key: Hashable) -> Any | None:
         if self.ttl_seconds <= 0:
             return None
-        now = time.monotonic()
         with self._lock:
+            self._expire(time.monotonic())
             entry = self._store.get(key)
-            if entry is None:
-                return None
-            if entry.expires_at <= now:
-                self._store.pop(key, None)
-                return None
-            return entry.value
+            return entry.value if entry is not None else None
 
     def set(self, key: Hashable, value: Any) -> None:
-        if self.ttl_seconds <= 0:
+        if self.ttl_seconds <= 0 or self.max_entries <= 0 or self.max_bytes <= 0:
             return
+        size = estimated_size((key, value)) + 128
         with self._lock:
-            if len(self._store) >= self.max_entries:
-                # Evict the soonest-to-expire entry to bound memory.
+            now = time.monotonic()
+            self._expire(now)
+            if key in self._store:
+                self._remove(key)
+            if size > self.max_bytes:
+                return
+            while self._store and (
+                len(self._store) >= self.max_entries or self._bytes + size > self.max_bytes
+            ):
                 oldest = min(self._store, key=lambda k: self._store[k].expires_at)
-                self._store.pop(oldest, None)
-            self._store[key] = _Entry(value=value, expires_at=time.monotonic() + self.ttl_seconds)
+                self._remove(oldest)
+            self._store[key] = _Entry(value, now + self.ttl_seconds, size)
+            self._bytes += size
 
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
+            self._bytes = 0
 
 
 def ttl_cached(ttl_seconds: float, max_entries: int = 512) -> Callable[[F], F]:
@@ -131,6 +180,7 @@ def ttl_cached(ttl_seconds: float, max_entries: int = 512) -> Callable[[F], F]:
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
                 key: Hashable = (args, tuple(sorted(kwargs.items())))
+                hash(key)
             except TypeError:
                 return func(*args, **kwargs)
             hit = cache.get(key)
