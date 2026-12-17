@@ -7,14 +7,13 @@ import re
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from threading import Lock
 from typing import Any
 
 import requests
 import yfinance as yf
 
-from app._perf import tune_session
+from app._perf import TTLCache, tune_session
 from app.analysis import trim_text
 from app.market_data import clean_ticker
 
@@ -129,12 +128,6 @@ class SecDataError(RuntimeError):
     pass
 
 
-@dataclass(frozen=True)
-class CacheEntry:
-    expires_at: float
-    value: Any
-
-
 class SecRequestGate:
     def __init__(self) -> None:
         self._lock = Lock()
@@ -226,9 +219,9 @@ class SecClient:
             else float_env("SEC_BACKOFF_MAX_SECONDS", DEFAULT_BACKOFF_MAX_SECONDS)
         )
         self._ticker_map: dict[str, dict[str, Any]] | None = None
-        self._json_cache: dict[str, CacheEntry] = {}
-        self._text_cache: dict[str, CacheEntry] = {}
-        self._source_pack_cache: dict[str, CacheEntry] = {}
+        self._json_cache = TTLCache(self.response_cache_seconds, max_bytes=32 * 1024 * 1024)
+        self._text_cache = TTLCache(self.response_cache_seconds, max_bytes=16 * 1024 * 1024)
+        self._source_pack_cache = TTLCache(self.source_pack_cache_seconds, max_bytes=16 * 1024 * 1024)
         self._cache_lock = Lock()
         self._source_pack_lock = Lock()
 
@@ -582,31 +575,19 @@ class SecClient:
             "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
         }
 
-    def cached_value(self, cache: dict[str, CacheEntry], key: str) -> Any | None:
-        with self._cache_lock:
-            entry = cache.get(key)
-            if entry is None:
-                return None
-            if entry.expires_at < time.monotonic():
-                cache.pop(key, None)
-                return None
-            return copy.deepcopy(entry.value)
+    def cached_value(self, cache: TTLCache, key: str) -> Any | None:
+        return copy.deepcopy(cache.get(key))
 
     def remember_value(
         self,
-        cache: dict[str, CacheEntry],
+        cache: TTLCache,
         key: str,
         value: Any,
         *,
         ttl_seconds: float,
     ) -> None:
-        if ttl_seconds <= 0:
-            return
-        with self._cache_lock:
-            cache[key] = CacheEntry(
-                expires_at=time.monotonic() + ttl_seconds,
-                value=copy.deepcopy(value),
-            )
+        if ttl_seconds > 0:
+            cache.set(key, copy.deepcopy(value))
 
 
 def retry_after_seconds(response: Any | None) -> float | None:
