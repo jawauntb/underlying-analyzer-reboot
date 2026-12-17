@@ -12,7 +12,7 @@ from typing import Any
 
 import requests
 
-from app._perf import tune_session
+from app._perf import TTLCache, tune_session
 
 EXA_SEARCH_URL = "https://api.exa.ai/search"
 EXA_CONTENTS_URL = "https://api.exa.ai/contents"
@@ -36,12 +36,6 @@ __all__ = [
 
 class ExaError(RuntimeError):
     pass
-
-
-@dataclass(frozen=True)
-class CacheEntry:
-    expires_at: float
-    value: Any
 
 
 @dataclass(frozen=True)
@@ -201,8 +195,7 @@ class ExaClient:
             if backoff_max_seconds is not None
             else _float_env("EXA_BACKOFF_MAX_SECONDS", DEFAULT_BACKOFF_MAX_SECONDS)
         )
-        self._cache: dict[str, CacheEntry] = {}
-        self._cache_lock = Lock()
+        self._cache = TTLCache(self.response_cache_seconds, max_bytes=16 * 1024 * 1024)
 
     def search(
         self,
@@ -366,26 +359,11 @@ class ExaClient:
         }
 
     def _cached(self, key: str) -> list[ExaResult] | None:
-        now = time.monotonic()
-        with self._cache_lock:
-            entry = self._cache.get(key)
-            if entry is None:
-                return None
-            if entry.expires_at < now:
-                self._cache.pop(key, None)
-                return None
-        # Copy outside the lock: CacheEntry is frozen and its value list is never
-        # mutated in place (_remember always replaces the entry), so the reference is
-        # a stable snapshot and the expensive deepcopy need not hold the lock.
-        return copy.deepcopy(entry.value)
+        return copy.deepcopy(self._cache.get(key))
 
     def _remember(self, key: str, value: list[ExaResult]) -> None:
-        if self.response_cache_seconds <= 0:
-            return
-        snapshot = copy.deepcopy(value)
-        expires_at = time.monotonic() + self.response_cache_seconds
-        with self._cache_lock:
-            self._cache[key] = CacheEntry(expires_at=expires_at, value=snapshot)
+        if self.response_cache_seconds > 0:
+            self._cache.set(key, copy.deepcopy(value))
 
 
 def _retry_after_seconds(response: Any | None) -> float | None:
